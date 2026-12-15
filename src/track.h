@@ -1,0 +1,54 @@
+#pragma once
+#include "physics.h"
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+struct TrackPoint {
+    Vector3 center, tangent, right;
+    float width, distance;
+    bool grass;
+};
+
+struct RoadSample {
+    TrackPoint road;
+    float lateral;
+    bool onRoad;
+    Surface surface;
+};
+
+class Track {
+public:
+    static Track Load(const std::filesystem::path& path);
+    RoadSample Sample(Vector3 position) const;
+    CarState StartingCar() const;
+    void Draw() const;
+    bool CrossedGate(std::size_t gate, Vector3 before, Vector3 after) const;
+
+    const std::string& Name() const { return name; }
+    const std::string& Id() const { return id; }
+    const std::vector<TrackPoint>& Points() const { return points; }
+    float Length() const { return length; }
+    std::size_t GateCount() const { return gates.size(); }
+
+private:
+    struct Triangle { Vector3 a, b, c; Color color; };
+    std::vector<TrackPoint> points;
+    std::vector<std::size_t> gates;
+    std::vector<Triangle> triangles;
+    std::map<std::pair<int, int>, std::vector<std::size_t>> grid;
+    std::string name, id;
+    float length{}, grassGrip{}, grassResistance{}, ground{};
+};
+
+std::vector<Track> LoadTracks(const std::filesystem::path& directory);
+
+class LapProgress {
+public:
+    bool Update(const Track& track, Vector3 before, Vector3 after);
+    std::size_t Passed() const { return passed; }
+
+private:
+    std::size_t passed{};
+};

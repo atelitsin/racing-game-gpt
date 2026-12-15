@@ -1,0 +1,287 @@
+#include "track.h"
+#include <raymath.h>
+#include <rlgl.h>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+constexpr float cellSize = 32;
+constexpr float searchPadding = 24;
+constexpr float gateSpacing = 11;
+
+struct Control {
+    Vector3 center{};
+    float width{};
+    bool grass{};
+};
+
+Vector3 Spline(Vector3 a, Vector3 b, Vector3 c, Vector3 d, float t)
+{
+    const Vector3 first = Vector3Lerp(b, c, t);
+    const Vector3 correctionB = Vector3Subtract(Vector3Scale(b, 2), Vector3Add(a, c));
+    const Vector3 correctionC = Vector3Subtract(Vector3Scale(c, 2), Vector3Add(b, d));
+    return Vector3Add(first, Vector3Scale(Vector3Lerp(correctionB, correctionC, t), t * (1 - t) / 2));
+}
+
+int Cell(float coordinate) { return int(std::floor(coordinate / cellSize)); }
+
+Vector3 Offset(const TrackPoint& point, float side, float elevation = 0)
+{
+    Vector3 result = Vector3Add(point.center, Vector3Scale(point.right, side));
+    result.y += elevation;
+    return result;
+}
+}
+
+Track Track::Load(const std::filesystem::path& path)
+{
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot open track: " + path.string());
+    Track track;
+    track.id = path.stem().string();
+    track.name = track.id;
+    track.grassGrip = 0.43f;
+    track.grassResistance = 0.11f;
+    float width = 10;
+    std::size_t start = 0;
+    bool readingPoints = false;
+    std::vector<Control> control;
+    for (std::string line; std::getline(file, line);) {
+        line = line.substr(0, line.find('#'));
+        std::istringstream row(line);
+        row >> std::ws;
+        if (row.eof()) continue;
+        if (line.substr(line.find_first_not_of(" \t")) == "[points]") {
+            readingPoints = true;
+            continue;
+        }
+        if (!readingPoints) {
+            const auto equals = line.find('=');
+            if (equals == std::string::npos) throw std::runtime_error("Expected key=value in " + path.string());
+            std::istringstream keyRow(line.substr(0, equals));
+            std::istringstream value(line.substr(equals + 1));
+            std::string key;
+            keyRow >> key;
+            if (key == "name") {
+                std::getline(value >> std::ws, track.name);
+                if (track.name.empty()) throw std::runtime_error("Empty track name");
+                continue;
+            }
+            if (key == "width") value >> width;
+            else if (key == "start") value >> start;
+            else if (key == "grass_grip") value >> track.grassGrip;
+            else if (key == "grass_resistance") value >> track.grassResistance;
+            else throw std::runtime_error("Unknown track field: " + key);
+            if (value.fail()) throw std::runtime_error("Invalid track field: " + key);
+            value >> std::ws;
+            if (!value.eof()) throw std::runtime_error("Extra track data: " + key);
+            continue;
+        }
+        Control point{};
+        point.width = width;
+        if (!(row >> point.center.x >> point.center.z)) throw std::runtime_error("Track point needs x z");
+        std::string token;
+        int number = 0;
+        while (row >> token) {
+            if (token == "grass") { point.grass = true; break; }
+            if (token == "asphalt") break;
+            std::size_t parsed{};
+            const float scalar = std::stof(token, &parsed);
+            if (parsed != token.size() || number == 2) throw std::runtime_error("Invalid track point: " + line);
+            if (number++ == 0) point.center.y = scalar;
+            else point.width = scalar;
+        }
+        if (row >> token) throw std::runtime_error("Extra track point data: " + line);
+        if (!std::isfinite(point.center.x) || !std::isfinite(point.center.y) || !std::isfinite(point.center.z) ||
+            std::abs(point.center.x) > 20000 || std::abs(point.center.z) > 20000 ||
+            std::abs(point.center.y) > 1000 || !(point.width >= 4 && point.width <= 40)) {
+            throw std::runtime_error("Track point outside supported range");
+        }
+        control.push_back(point);
+    }
+    if (control.size() < 4 || start >= control.size() || !(track.grassGrip > 0 && track.grassGrip <= 1) ||
+        !(track.grassResistance >= 0 && track.grassResistance <= 1)) {
+        throw std::runtime_error("Invalid track configuration: " + path.string());
+    }
+    std::rotate(control.begin(), control.begin() + start, control.end());
+    const std::size_t count = control.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& a = control[(i + count - 1) % count];
+        const auto& b = control[i];
+        const auto& c = control[(i + 1) % count];
+        const auto& d = control[(i + 2) % count];
+        const float span = Vector2Distance({b.center.x, b.center.z}, {c.center.x, c.center.z});
+        if (span < 2) throw std::runtime_error("Track control points too close");
+        const int subdivisions = int(std::ceil(span / 3.5f));
+        for (int j = 0; j < subdivisions; ++j) {
+            const float t = float(j) / subdivisions;
+            const Vector3 p = Spline(a.center, b.center, c.center, d.center, t);
+            const Vector3 q = Spline(a.center, b.center, c.center, d.center, t + 0.001f);
+            const Vector3 tangent = Vector3Normalize(Vector3Subtract(q, p));
+            const Vector3 right = Vector3Normalize({-tangent.z, 0, tangent.x});
+            if (Vector3LengthSqr(right) < 0.9f) throw std::runtime_error("Degenerate track tangent");
+            if (!track.points.empty()) track.length += Vector3Distance(track.points.back().center, p);
+            track.points.push_back({p, tangent, right, Lerp(b.width, c.width, t), track.length, b.grass});
+            track.ground = std::min(track.ground, p.y);
+        }
+    }
+    track.length += Vector3Distance(track.points.back().center, track.points.front().center);
+    track.ground -= 0.09f;
+    const auto quad = [&](Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color) {
+        const Vector3 light = Vector3Normalize({-0.45f, 0.82f, -0.36f});
+        const Vector3 normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
+        const float intensity = 0.64f + 0.36f * std::max(0.0f, Vector3DotProduct(normal, light));
+        const Color lit = ColorBrightness(color, intensity - 1.0f);
+        track.triangles.push_back({a, b, c, lit});
+        track.triangles.push_back({a, c, d, lit});
+    };
+    float lastGate = -gateSpacing;
+    for (std::size_t i = 0; i < track.points.size(); ++i) {
+        const auto& a = track.points[i];
+        const auto& b = track.points[(i + 1) % track.points.size()];
+        if (a.distance - lastGate >= gateSpacing && track.length - a.distance >= gateSpacing * 0.6f) {
+            track.gates.push_back(i);
+            lastGate = a.distance;
+        }
+        const float aw = a.width / 2, bw = b.width / 2;
+        const Color road = a.grass ? Color{109, 124, 76, 255} : Color{71, 74, 81, 255};
+        quad(Offset(a, -aw), Offset(a, aw), Offset(b, bw), Offset(b, -bw), road);
+        const float bend = Vector3Distance(a.tangent, b.tangent) /
+                           std::max(0.1f, Vector3Distance(a.center, b.center));
+        for (float side : {-1.0f, 1.0f}) {
+            const bool curb = bend > 0.006f && !a.grass;
+            const float rim = curb ? 0.55f : 0.16f;
+            const Color edge = curb && i % 2 == 0 ? Color{218, 66, 66, 255} : Color{229, 224, 204, 255};
+            const float inner = side * aw, outer = side * (aw + rim);
+            const float nextInner = side * bw, nextOuter = side * (bw + rim);
+            const Vector3 nearA = Offset(a, std::min(inner, outer), 0.018f);
+            const Vector3 farA = Offset(a, std::max(inner, outer), 0.018f);
+            const Vector3 nearB = Offset(b, std::min(nextInner, nextOuter), 0.018f);
+            const Vector3 farB = Offset(b, std::max(nextInner, nextOuter), 0.018f);
+            quad(nearA, farA, farB, nearB, edge);
+            Vector3 slopeA = Offset(a, side * (aw + 15));
+            Vector3 slopeB = Offset(b, side * (bw + 15));
+            slopeA.y = slopeB.y = track.ground + 0.01f;
+            const Vector3 shoulderA = Offset(a, outer);
+            const Vector3 shoulderB = Offset(b, nextOuter);
+            if (side > 0) quad(shoulderA, slopeA, slopeB, shoulderB, {103, 134, 83, 255});
+            else quad(slopeA, shoulderA, shoulderB, slopeB, {103, 134, 83, 255});
+        }
+        const float x0 = std::min(a.center.x, b.center.x);
+        const float x1 = std::max(a.center.x, b.center.x);
+        const float z0 = std::min(a.center.z, b.center.z);
+        const float z1 = std::max(a.center.z, b.center.z);
+        for (int x = Cell(x0 - searchPadding); x <= Cell(x1 + searchPadding); ++x) {
+            for (int z = Cell(z0 - searchPadding); z <= Cell(z1 + searchPadding); ++z)
+                track.grid[{x, z}].push_back(i);
+        }
+    }
+    const auto& line = track.points.front();
+    constexpr int checks = 14;
+    for (int row = 0; row < 2; ++row) {
+        for (int i = 0; i < checks; ++i) {
+            const Vector3 left = Offset(line, line.width * (float(i) / checks - 0.5f), 0.039f);
+            const Vector3 right = Offset(line, line.width * (float(i + 1) / checks - 0.5f), 0.039f);
+            const Vector3 forward = Vector3Scale(line.tangent, 0.55f);
+            const Vector3 shift = Vector3Scale(forward, row - 1.0f);
+            const Vector3 a = Vector3Add(left, shift), b = Vector3Add(right, shift);
+            quad(a, b, Vector3Add(b, forward), Vector3Add(a, forward),
+                 (row + i) % 2 ? RAYWHITE : Color{28, 31, 38, 255});
+        }
+    }
+    return track;
+}
+
+RoadSample Track::Sample(Vector3 position) const
+{
+    float nearest = std::numeric_limits<float>::max();
+    TrackPoint road{};
+    const auto consider = [&](std::size_t i) {
+        const auto& a = points[i];
+        const auto& b = points[(i + 1) % points.size()];
+        const Vector2 span{b.center.x - a.center.x, b.center.z - a.center.z};
+        const Vector2 delta{position.x - a.center.x, position.z - a.center.z};
+        const float t = Clamp(Vector2DotProduct(delta, span) / std::max(1e-6f, Vector2LengthSqr(span)), 0, 1);
+        const float squared = Vector2LengthSqr(Vector2Subtract(delta, Vector2Scale(span, t)));
+        if (squared >= nearest) return;
+        nearest = squared;
+        road = {Vector3Lerp(a.center, b.center, t), Vector3Normalize(Vector3Lerp(a.tangent, b.tangent, t)),
+                Vector3Normalize(Vector3Lerp(a.right, b.right, t)), Lerp(a.width, b.width, t),
+                Lerp(a.distance, i + 1 == points.size() ? length : b.distance, t), a.grass};
+    };
+    const auto cell = grid.find({Cell(position.x), Cell(position.z)});
+    if (cell != grid.end()) for (auto i : cell->second) consider(i);
+    if (nearest >= searchPadding * searchPadding) {
+        for (std::size_t i = 0; i < points.size(); ++i) consider(i);
+    }
+    const float sideways = Vector3DotProduct(Vector3Subtract(position, road.center), road.right);
+    const float offset = std::sqrt(nearest) - road.width / 2;
+    const bool onRoad = offset <= 0;
+    road.center.y = Lerp(road.center.y, ground + 0.01f, Clamp(offset / 15, 0, 1));
+    return {road, sideways, onRoad,
+            {onRoad && !road.grass ? 1.0f : grassGrip,
+             onRoad && !road.grass ? 0.0f : grassResistance,
+             onRoad ? road.tangent.y : 0.0f}};
+}
+
+CarState Track::StartingCar() const
+{
+    CarState car;
+    const auto& start = points.front();
+    car.heading = std::atan2(-start.tangent.x, start.tangent.z);
+    car.position = Vector3Subtract(start.center, Vector3Scale(start.tangent, 4));
+    car.position.y = Sample(car.position).road.center.y;
+    return car;
+}
+
+void Track::Draw() const
+{
+    DrawPlane({0, ground, 0}, {90000, 90000}, {99, 130, 80, 255});
+    rlBegin(RL_TRIANGLES);
+    for (const auto& t : triangles) {
+        if (rlCheckRenderBatchLimit(3)) {
+            rlEnd();
+            rlBegin(RL_TRIANGLES);
+        }
+        rlColor4ub(t.color.r, t.color.g, t.color.b, 255);
+        rlVertex3f(t.a.x, t.a.y, t.a.z);
+        rlVertex3f(t.b.x, t.b.y, t.b.z);
+        rlVertex3f(t.c.x, t.c.y, t.c.z);
+    }
+    rlEnd();
+}
+
+bool Track::CrossedGate(std::size_t gate, Vector3 before, Vector3 after) const
+{
+    const auto& line = points[gates[gate]];
+    const Vector3 tangent = Vector3Normalize({line.tangent.x, 0, line.tangent.z});
+    const float a = Vector3DotProduct(Vector3Subtract(before, line.center), tangent);
+    const float b = Vector3DotProduct(Vector3Subtract(after, line.center), tangent);
+    if (a >= 0 || b < 0) return false;
+    const Vector3 crossing = Vector3Subtract(Vector3Lerp(before, after, -a / (b - a)), line.center);
+    return std::abs(Vector3DotProduct(crossing, line.right)) <= line.width / 2 && std::abs(crossing.y) < 2.5f;
+}
+
+bool LapProgress::Update(const Track& track, Vector3 before, Vector3 after)
+{
+    if (passed > track.GateCount()) return true;
+    if (track.CrossedGate(passed % track.GateCount(), before, after)) ++passed;
+    return passed > track.GateCount();
+}
+
+std::vector<Track> LoadTracks(const std::filesystem::path& directory)
+{
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".track") paths.push_back(entry.path());
+    }
+    std::sort(paths.begin(), paths.end());
+    if (paths.empty()) throw std::runtime_error("No tracks in " + directory.string());
+    std::vector<Track> tracks;
+    for (const auto& path : paths) tracks.push_back(Track::Load(path));
+    return tracks;
+}
