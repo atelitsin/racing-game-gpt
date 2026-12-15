@@ -36,6 +36,12 @@ Vector2 Tire(float longitudinal, float slip, float stiffness, float load, float 
 }
 }
 
+float SteeringLimit(const CarSpec& spec, float speed)
+{
+    const float sensitivity = spec.steeringSensitivity * speed;
+    return spec.steeringAngle / (1 + sensitivity + sensitivity * sensitivity);
+}
+
 void StepCar(CarState& car, const CarSpec& spec, const DriverInput& input, float dt, Surface surface)
 {
     const float u = car.speed;
@@ -43,7 +49,7 @@ void StepCar(CarState& car, const CarSpec& spec, const DriverInput& input, float
     const float frontArm = spec.wheelbase * spec.rearWeight;
     const float rearArm = spec.wheelbase - frontArm;
     const float response = 1 - std::exp(-spec.steeringResponse * dt);
-    const float target = input.steering * spec.steeringAngle / (1 + spec.steeringSensitivity * u);
+    const float target = input.steering * SteeringLimit(spec, u);
     car.steering = Lerp(car.steering, target, response);
 
     car.shiftRemaining = std::max(0.0f, car.shiftRemaining - dt);
@@ -88,11 +94,15 @@ void StepCar(CarState& car, const CarSpec& spec, const DriverInput& input, float
     const float rearBrake = brake - frontBrake;
     const bool antiLock = spec.abs && u > 1.5f;
     const float frontDemand = antiLock ? std::min(frontBrake, frontPeak * spec.absReserve) : frontBrake;
-    const float rearDemand = antiLock ? std::min(rearBrake, rearPeak * spec.absReserve) : rearBrake;
     const float handbrake = input.handbrake ? spec.handbrakeForce : 0;
     const float denominator = std::max(u, 3.0f);
     const float frontSlip = car.steering - std::atan2(v + frontArm * car.yawRate, denominator);
     const float rearSlip = -std::atan2(v - rearArm * car.yawRate, denominator);
+    // Reserve room in the rear friction circle for cornering and engine braking.
+    const float rearLateral = std::min(std::abs(spec.rearStiffness * rearLoad * rearSlip), rearPeak);
+    const float rearBrakeLimit = std::sqrt(std::max(0.0f, rearPeak * rearPeak - rearLateral * rearLateral));
+    const float rearBrakeRoom = std::max(0.0f, rearBrakeLimit * spec.absReserve + std::min(drive, 0.0f));
+    const float rearDemand = antiLock ? std::min(rearBrake, rearBrakeRoom) : rearBrake;
     const Vector2 front = Tire(-frontDemand, frontSlip, spec.frontStiffness, frontLoad,
                                frontPeak, !antiLock && frontBrake > frontPeak);
     const Vector2 rear = Tire(drive - rearDemand - handbrake, rearSlip, spec.rearStiffness,

@@ -52,7 +52,7 @@ DriverInput FollowTrack(const Race& race, const CarSpec& spec, KeyboardPulses& k
     const float forward = Vector3DotProduct(Forward(car.heading), delta);
     const float right = Vector3DotProduct(Right(car.heading), delta);
     const float angle = std::atan2(2 * spec.wheelbase * right, forward * forward + right * right);
-    const float maxSteering = spec.steeringAngle / (1 + spec.steeringSensitivity * car.speed);
+    const float maxSteering = SteeringLimit(spec, car.speed);
     const float throttle = std::clamp((15.5f - car.speed) * 0.42f, 0.f, 1.f);
     const float brake = std::clamp((car.speed - 16.0f) * 0.32f, 0.f, 1.f);
     return {KeyboardPulses::Emit(throttle, keys.throttle), KeyboardPulses::Emit(brake, keys.brake),
@@ -90,13 +90,31 @@ void CheckSimulation(const Track& track, const CarSpec& spec)
     StepCar(slow, spec, {0, 0, 1}, step);
     StepCar(fast, spec, {0, 0, 1}, step);
     if (fast.steering >= slow.steering) throw std::runtime_error("Missing steering speed sensitivity");
-    for (int i = 0; i < 2000 && circle.heading < 2 * PI; ++i) {
+    for (int i = 0; i < 3200 && circle.heading < 2 * PI; ++i) {
         const float throttle = std::clamp((14.0f - circle.speed) * 0.45f, 0.0f, 1.0f);
         StepCar(circle, spec, {throttle, 0, 0.42f}, step);
     }
     if (circle.heading < 2 * PI || Vector3Length(circle.position) > 16)
         throw std::runtime_error("Constant-radius handling check failed");
-    std::cout << "Physics checks passed: steering, circle, braking, grass and shortcut rejection\n";
+    for (const float speed : {25.0f, 100.0f / 3.0f}) {
+        for (const bool brakeInTurn : {false, true}) {
+            CarState turning{};
+            turning.speed = speed;
+            turning.gear = 2;
+            float peakSlip = 0;
+            for (int tick = 0; tick < 240; ++tick) {
+                DriverInput command{};
+                command.steering = tick < 180 ? 1.0f : 0.0f;
+                command.throttle = !brakeInTurn && tick < 60 ? 0.6f : 0.0f;
+                command.brake = brakeInTurn && tick >= 60 ? 0.75f : 0.0f;
+                StepCar(turning, spec, command, step);
+                peakSlip = std::max(peakSlip, std::abs(std::atan2(turning.lateralSpeed, turning.speed)));
+            }
+            if (!std::isfinite(turning.heading) || peakSlip > 12 * DEG2RAD)
+                throw std::runtime_error("Excessive sideslip during lift-off or braking in a turn");
+        }
+    }
+    std::cout << "Physics checks passed: steering, circle, lift-off, braking, grass and shortcut rejection\n";
 }
 
 struct SmokeDirectory {
