@@ -2,10 +2,12 @@
 #include <raymath.h>
 #include <rlgl.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 
@@ -13,6 +15,8 @@ namespace {
 constexpr float cellSize = 32;
 constexpr float searchPadding = 24;
 constexpr float gateSpacing = 11;
+
+struct Corner { float entry, exit; int direction; };
 
 struct Control {
     Vector3 center{};
@@ -36,6 +40,48 @@ Vector3 Offset(const TrackPoint& point, float side, float elevation = 0)
     result.y += elevation;
     return result;
 }
+void DrawDigit(int digit, float x)
+{
+    constexpr std::array<unsigned, 10> masks{63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
+    constexpr Vector2 segments[]{{0, 0.30f}, {-0.17f, 0.15f}, {-0.17f, -0.15f}, {0, -0.30f},
+                                 {0.17f, -0.15f}, {0.17f, 0.15f}, {0, 0}};
+    for (std::size_t i = 0; i < std::size(segments); ++i) {
+        if ((masks[digit] & (1u << i)) == 0) continue;
+        const auto offset = segments[i];
+        const bool horizontal = offset.x == 0;
+        DrawCube({x + offset.x, 1.63f + offset.y, -0.088f},
+                 horizontal ? 0.29f : 0.07f, horizontal ? 0.07f : 0.25f, 0.015f, RAYWHITE);
+    }
+}
+
+void DrawBrakingBoard(int metres)
+{
+    DrawCube({0, 0.73f, 0}, 0.10f, 1.46f, 0.12f, LIGHTGRAY);
+    DrawCube({0, 1.64f, 0}, 1.91f, 1.04f, 0.15f, RAYWHITE);
+    DrawCube({0, 1.64f, -0.08f}, 1.78f, 0.91f, 0.012f, {27, 38, 48, 255});
+    DrawCube({0, 1.64f, 0.08f}, 1.93f, 1.06f, 0.017f, {82, 91, 94, 255});
+    const std::string number = std::to_string(metres);
+    for (std::size_t i = 0; i < number.size(); ++i)
+        DrawDigit(number[i] - '0', (float(number.size() - 1) * 0.5f - float(i)) * 0.51f);
+}
+
+void DrawChevron(int direction)
+{
+    DrawCube({0, 0.65f, 0}, 0.11f, 1.30f, 0.14f, LIGHTGRAY);
+    DrawCube({0, 1.48f, 0}, 2.25f, 1.12f, 0.15f, {249, 203, 67, 255});
+    DrawCube({0, 1.48f, 0.08f}, 2.27f, 1.14f, 0.017f, {82, 91, 94, 255});
+    constexpr Color ink{36, 34, 30, 255};
+    for (float x : {-0.48f, 0.48f}) {
+        for (float y : {-1.0f, 1.0f}) {
+            rlPushMatrix();
+            rlTranslatef(x, 1.48f + y * 0.20f, -0.087f);
+            rlRotatef(-y * direction * 40, 0, 0, 1);
+            DrawCube({}, 0.23f, 0.58f, 0.013f, ink);
+            rlPopMatrix();
+        }
+    }
+}
+
 }
 
 Track Track::Load(const std::filesystem::path& path)
@@ -49,8 +95,10 @@ Track Track::Load(const std::filesystem::path& path)
     track.grassResistance = 0.11f;
     float width = 10;
     std::size_t start = 0;
-    bool readingPoints = false;
+    enum class Section { Header, Points, Corners };
+    auto section = Section::Header;
     std::vector<Control> control;
+    std::vector<Corner> corners;
     for (std::string line; std::getline(file, line);) {
         line = line.substr(0, line.find('#'));
         std::istringstream row(line);
@@ -58,11 +106,23 @@ Track Track::Load(const std::filesystem::path& path)
         if (row.eof()) continue;
         const auto first = line.find_first_not_of(" \t\r");
         const auto last = line.find_last_not_of(" \t\r");
-        if (line.substr(first, last - first + 1) == "[points]") {
-            readingPoints = true;
+        const auto heading = line.substr(first, last - first + 1);
+        if (heading == "[points]") { section = Section::Points; continue; }
+        if (heading == "[corners]") { section = Section::Corners; continue; }
+        if (section == Section::Corners) {
+            Corner corner{};
+            char direction{};
+            std::string extra;
+            if (!(row >> corner.entry >> corner.exit >> direction) || (row >> extra) ||
+                !(corner.entry >= 0 && corner.exit - corner.entry >= 18) ||
+                (direction != 'L' && direction != 'R')) {
+                throw std::runtime_error("Invalid corner marker: " + line);
+            }
+            corner.direction = direction == 'R' ? 1 : -1;
+            corners.push_back(corner);
             continue;
         }
-        if (!readingPoints) {
+        if (section == Section::Header) {
             const auto equals = line.find('=');
             if (equals == std::string::npos) throw std::runtime_error("Expected key=value in " + path.string());
             std::istringstream keyRow(line.substr(0, equals));
@@ -134,6 +194,26 @@ Track Track::Load(const std::filesystem::path& path)
     }
     track.length += Vector3Distance(track.points.back().center, track.points.front().center);
     track.ground -= 0.09f;
+    std::sort(corners.begin(), corners.end(), [](const Corner& a, const Corner& b) { return a.entry < b.entry; });
+    float previousExit = -1;
+    for (const auto& corner : corners) {
+        if (corner.exit >= track.length || corner.entry < previousExit)
+            throw std::runtime_error("Corner markers overlap or exceed lap length");
+        previousExit = corner.exit;
+        for (const int marker : {100, 50, 25}) {
+            const auto point = track.AtDistance(corner.entry - marker);
+            const float edge = point.width / 2 + 1.45f;
+            track.signs.push_back({Offset(point, -corner.direction * edge), point.tangent, marker, 0});
+        }
+        for (float distance = corner.entry + 7; distance <= corner.exit; distance += 14) {
+            const auto point = track.AtDistance(distance);
+            const auto approach = track.AtDistance(distance - 20);
+            const float edge = point.width / 2 + 1.5f;
+            const auto base = Offset(point, -corner.direction * edge);
+            const auto facing = Vector3Normalize(Vector3Subtract(base, approach.center));
+            track.signs.push_back({base, facing, 0, corner.direction});
+        }
+    }
     const auto quad = [&](Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color) {
         const Vector3 light = Vector3Normalize({-0.45f, 0.82f, -0.36f});
         const Vector3 normal = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
@@ -156,8 +236,11 @@ Track Track::Load(const std::filesystem::path& path)
         const float bend = Vector3Distance(a.tangent, b.tangent) /
                            std::max(0.1f, Vector3Distance(a.center, b.center));
         for (float side : {-1.0f, 1.0f}) {
-            const bool curb = bend > 0.006f && !a.grass;
-            const float rim = curb ? 0.55f : 0.16f;
+            const bool marked = std::any_of(corners.begin(), corners.end(), [&](const Corner& corner) {
+                return a.distance >= corner.entry && a.distance < corner.exit && side == corner.direction;
+            });
+            const bool curb = !a.grass && (corners.empty() ? bend > 0.006f : marked);
+            const float rim = curb ? 0.83f : 0.22f;
             const Color edge = curb && i % 2 == 0 ? Color{218, 66, 66, 255} : Color{229, 224, 204, 255};
             const float inner = side * aw, outer = side * (aw + rim);
             const float nextInner = side * bw, nextOuter = side * (bw + rim);
@@ -212,7 +295,10 @@ Track Track::Load(const std::filesystem::path& path)
             const float distance = point.width / 2 + 5.5f + 36 * random();
             Vector3 base = Offset(point, side * distance);
             const auto road = track.Sample(base);
-            if (std::abs(road.lateral) < road.road.width / 2 + 4.5f) continue;
+            if (std::abs(road.lateral) < road.road.width / 2 + 4.5f ||
+                std::any_of(track.signs.begin(), track.signs.end(), [&](const Sign& sign) {
+                    return Vector3DistanceSqr(base, sign.base) < 121;
+                })) continue;
             base.y = road.road.center.y;
             track.props.push_back({base, 3.8f + 9.0f * random(), true});
         }
@@ -227,6 +313,20 @@ Track Track::Load(const std::filesystem::path& path)
             track.props.push_back({base, 48 + 78 * random(), false});
     }
     return track;
+}
+
+TrackPoint Track::AtDistance(float distance) const
+{
+    distance = std::fmod(distance, length);
+    if (distance < 0) distance += length;
+    const auto next = std::upper_bound(points.begin(), points.end(), distance,
+                                       [](float d, const TrackPoint& p) { return d < p.distance; });
+    const auto& a = *std::prev(next);
+    const auto& b = next == points.end() ? points.front() : *next;
+    const float end = next == points.end() ? length : b.distance;
+    const float t = (distance - a.distance) / std::max(0.001f, end - a.distance);
+    return {Vector3Lerp(a.center, b.center, t), Vector3Normalize(Vector3Lerp(a.tangent, b.tangent, t)),
+            Vector3Normalize(Vector3Lerp(a.right, b.right, t)), Lerp(a.width, b.width, t), distance, a.grass};
 }
 
 RoadSample Track::Sample(Vector3 position) const
@@ -299,6 +399,18 @@ void Track::Draw(Vector3 observer) const
             DrawCylinder({prop.base.x, prop.base.y + h * 0.51f, prop.base.z},
                          0, h * 0.20f, h * 0.53f, 6, {72, 117, 89, 255});
         }
+    }
+
+    for (const auto& sign : signs) {
+        if (Vector3DistanceSqr(sign.base, observer) > 250 * 250) continue;
+        rlPushMatrix();
+        rlTranslatef(sign.base.x, sign.base.y, sign.base.z);
+        rlRotatef(std::atan2(sign.facing.x, sign.facing.z) * RAD2DEG, 0, 1, 0);
+        if (sign.metres > 0) {
+            rlScalef(1.15f, 1.12f, 1);
+            DrawBrakingBoard(sign.metres);
+        } else DrawChevron(sign.direction);
+        rlPopMatrix();
     }
 
     const auto& start = points.front();

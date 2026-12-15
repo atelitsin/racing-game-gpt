@@ -32,29 +32,35 @@ struct KeyboardPulses {
     }
 };
 
-DriverInput FollowTrack(const Race& race, const CarSpec& spec, KeyboardPulses& keys)
+float ApproachSpeed(const Track& track, float distance)
+{
+    // Allow time to brake before a bend using the curvature ahead, not current steering.
+    float limit = 31.0f;
+    for (float ahead = 0; ahead <= 115; ahead += 5) {
+        const auto before = track.AtDistance(distance + ahead - 7);
+        const auto after = track.AtDistance(distance + ahead + 7);
+        const float curvature = Vector3Distance(before.tangent, after.tangent) / 14;
+        const float bendSpeedSquared = 4.5f / std::max(curvature, 0.001f);
+        limit = std::min(limit, std::sqrt(bendSpeedSquared + 2 * 4.3f * std::max(0.0f, ahead - 9)));
+    }
+    return limit;
+}
+
+DriverInput FollowTrack(const Race& race, const CarSpec& spec, KeyboardPulses& keys, bool fast)
 {
     const auto& car = race.Car();
     const auto& track = race.Road();
     const auto road = track.Sample(car.position);
-    const auto& points = track.Points();
-    const float lookAhead = 7 + 0.21f * car.speed;
-    const float targetDistance = std::fmod(road.road.distance + lookAhead, track.Length());
-    const auto target = std::lower_bound(points.begin(), points.end(), targetDistance,
-                                        [](const TrackPoint& p, float d) { return p.distance < d; });
-    const auto& next = target == points.end() ? points.front() : *target;
-    const auto& previous = target == points.begin() ? points.back() : *std::prev(target);
-    const float end = target == points.end() ? track.Length() : next.distance;
-    const auto goal = target == points.begin() ? next.center :
-                      Vector3Lerp(previous.center, next.center,
-                                  (targetDistance - previous.distance) / (end - previous.distance));
+    const float lookAhead = 7 + (fast ? 0.43f : 0.21f) * car.speed;
+    const auto goal = track.AtDistance(road.road.distance + lookAhead).center;
     const auto delta = Vector3Subtract(goal, car.position);
     const float forward = Vector3DotProduct(Forward(car.heading), delta);
     const float right = Vector3DotProduct(Right(car.heading), delta);
     const float angle = std::atan2(2 * spec.wheelbase * right, forward * forward + right * right);
     const float maxSteering = SteeringLimit(spec, car.speed);
-    const float throttle = std::clamp((15.5f - car.speed) * 0.42f, 0.f, 1.f);
-    const float brake = std::clamp((car.speed - 16.0f) * 0.32f, 0.f, 1.f);
+    const float pace = fast ? ApproachSpeed(track, road.road.distance) : 15.5f;
+    const float throttle = std::clamp((pace - car.speed) * 0.42f, 0.f, 1.f);
+    const float brake = std::clamp((car.speed - pace - 0.5f) * 0.32f, 0.f, 1.f);
     DriverInput input{KeyboardPulses::Emit(throttle, keys.throttle), KeyboardPulses::Emit(brake, keys.brake),
                       KeyboardPulses::Emit(std::clamp(angle / maxSteering, -1.0f, 1.0f), keys.steering)};
     input.keyboardBrake = input.keyboardThrottle = input.keyboardSteering = true;
@@ -181,7 +187,8 @@ struct SmokeDirectory {
 int main(int argc, char** argv)
 try {
     const std::string_view flag = argc == 2 ? argv[1] : "";
-    const bool smoke = flag == "--smoke";
+    const bool fastSmoke = flag == "--smoke-fast";
+    const bool smoke = flag == "--smoke" || fastSmoke;
     const auto assets = std::filesystem::path(GetApplicationDirectory()) / "assets";
     const CarSpec spec = LoadCar(assets / "cars/serein.car");
     const auto tracks = LoadTracks(assets / "tracks");
@@ -197,6 +204,8 @@ try {
     if (!IsWindowReady()) return 1;
     SetTargetFPS(60);
     SetExitKey(KEY_NULL);
+    float peakSpeed = 0;
+    int brakeSteps = 0, offRoadSteps = 0;
     {
         const CarVisual visual;
         RaceAudio audio(assets / "audio", !smoke && flag != "--mute");
@@ -288,7 +297,8 @@ try {
                 camera.Reset();
                 keys = {};
                 replay = {};
-                keyboardFrame = 0;
+                keyboardFrame = brakeSteps = offRoadSteps = 0;
+                peakSpeed = 0;
                 pendingShift = 0;
                 pendingTransmission = false;
                 accumulator = 0;
@@ -304,8 +314,13 @@ try {
             accumulator += smoke ? 0.5 : dt;
             while (accumulator >= step) {
                 if (smoke && race.State() == Phase::Racing) {
-                    if (keyboardFrame++ % 2 == 0) replay = FollowTrack(race, spec, keys);
+                    if (keyboardFrame++ % 2 == 0) replay = FollowTrack(race, spec, keys, fastSmoke);
                     input = replay;
+                    if (fastSmoke) {
+                        peakSpeed = std::max(peakSpeed, race.Car().speed);
+                        brakeSteps += input.brake > 0;
+                        offRoadSteps += !race.Road().Sample(race.Car().position).onRoad;
+                    }
                 }
                 input.shift = pendingShift;
                 input.toggleTransmission = pendingTransmission;
@@ -349,6 +364,11 @@ try {
             std::cout << "S" << i + 1 << ": " << seconds << " s\n";
         }
         if (std::abs(sectors - race.Time()) > 1e-8) return 1;
+        if (fastSmoke) {
+            std::cout << "Fast keyboard lap: " << peakSpeed * 3.6f << " km/h peak, "
+                      << brakeSteps * step << " s braking, " << offRoadSteps * step << " s off road\n";
+            if (peakSpeed < 25 || brakeSteps < 40 || offRoadSteps != 0) return 1;
+        }
         const double best = race.SessionBest();
         race.Start();
         if (race.State() != Phase::Countdown || race.Time() != 0 || race.GatesPassed() != 0 ||

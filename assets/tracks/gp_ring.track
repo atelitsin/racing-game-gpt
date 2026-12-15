@@ -26,3 +26,13 @@ grass_resistance = 0.12
 -109 -203
 -28 -152
 0 -78
+
+[corners]
+# Entry, end of marked bend (metres from start), direction.
+200 275 R
+383 425 L
+518 594 R
+768 823 R
+922 1032 L
+1138 1208 R
+1512 1576 R
