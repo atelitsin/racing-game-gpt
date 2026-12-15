@@ -83,6 +83,7 @@ CarState Interpolate(const CarState& before, const CarState& after, float alpha)
     result.heading = Lerp(before.heading, after.heading, alpha);
     result.speed = Lerp(before.speed, after.speed, alpha);
     result.pitch = Lerp(before.pitch, after.pitch, alpha);
+    result.gradePitch = Lerp(before.gradePitch, after.gradePitch, alpha);
     result.roll = Lerp(before.roll, after.roll, alpha);
     result.steering = Lerp(before.steering, after.steering, alpha);
     return result;
@@ -94,7 +95,7 @@ void DrawCar(const CarState& car, const CarSpec& spec)
     rlTranslatef(car.position.x, car.position.y, car.position.z);
     rlRotatef(-car.heading * RAD2DEG, 0, 1, 0);
     rlTranslatef(0, spec.cgHeight, 0);
-    rlRotatef(car.pitch * RAD2DEG, 1, 0, 0);
+    rlRotatef((car.pitch + car.gradePitch) * RAD2DEG, 1, 0, 0);
     rlRotatef(car.roll * RAD2DEG, 0, 0, 1);
     rlTranslatef(0, -spec.cgHeight, 0);
     DrawCube({0, 0.53f, 0}, 1.8f, 0.52f, 4.1f, GRAY);
