@@ -15,13 +15,13 @@ CarSpec LoadCar(const std::filesystem::path& path)
     std::unordered_map<std::string, std::string> values;
     for (std::string line; std::getline(file, line);) {
         line = line.substr(0, line.find('#'));
-        std::istringstream row(line);
-        std::string key;
-        if (!(row >> key)) continue;
-        char equals;
-        if (!(row >> equals) || equals != '=' || !values.emplace(key, row.str().substr(
-                static_cast<std::size_t>(row.tellg()))).second) {
-            throw std::runtime_error("Invalid car field: " + key);
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        const auto equals = line.find('=');
+        std::istringstream field(line.substr(0, equals));
+        std::string key, extra;
+        if (equals == std::string::npos || !(field >> key) || field >> extra ||
+            !values.emplace(key, line.substr(equals + 1)).second) {
+            throw std::runtime_error("Invalid car field: " + line);
         }
     }
     const auto list = [&](const char* key) {
@@ -89,34 +89,101 @@ CarState Interpolate(const CarState& before, const CarState& after, float alpha)
     return result;
 }
 
-void DrawCar(const CarState& car, const CarSpec& spec)
+CarVisual::CarVisual()
+    : cube(LoadModelFromMesh(GenMeshCube(1, 1, 1))),
+      cylinder(LoadModelFromMesh(GenMeshCylinder(1, 1, 14))),
+      light(LoadShaderFromMemory(
+          R"(#version 330
+             in vec3 vertexPosition;
+             in vec3 vertexNormal;
+             uniform mat4 mvp;
+             uniform mat4 matNormal;
+             out vec3 normal;
+             void main() {
+                 normal = mat3(matNormal) * vertexNormal;
+                 gl_Position = mvp * vec4(vertexPosition, 1.0);
+             })",
+          R"(#version 330
+             in vec3 normal;
+             uniform vec4 colDiffuse;
+             out vec4 finalColor;
+             void main() {
+                 vec3 sun = normalize(vec3(-0.45, 0.82, -0.36));
+                 float diffuse = max(dot(normalize(normal), sun), 0.0);
+                 finalColor = vec4(colDiffuse.rgb * (0.62 + 0.38 * diffuse), colDiffuse.a);
+             })"))
 {
-    rlPushMatrix();
-    rlTranslatef(car.position.x, car.position.y, car.position.z);
-    rlRotatef(-car.heading * RAD2DEG, 0, 1, 0);
-    rlTranslatef(0, spec.cgHeight, 0);
-    rlRotatef((car.pitch + car.gradePitch) * RAD2DEG, 1, 0, 0);
-    rlRotatef(car.roll * RAD2DEG, 0, 0, 1);
-    rlTranslatef(0, -spec.cgHeight, 0);
-    DrawCube({0, 0.53f, 0}, 1.8f, 0.52f, 4.1f, GRAY);
-    DrawCube({0, 0.91f, -0.22f}, 1.52f, 0.47f, 1.85f, DARKGRAY);
-    rlPopMatrix();
+    cube.materials[0].shader = light;
+    cylinder.materials[0].shader = light;
+}
 
+CarVisual::~CarVisual()
+{
+    UnloadModel(cube);
+    UnloadModel(cylinder);
+    if (IsShaderValid(light)) UnloadShader(light);
+}
+
+void CarVisual::Draw(const CarState& car, const CarSpec& spec) const
+{
+    const Matrix heading = MatrixMultiply(MatrixRotateY(-car.heading),
+        MatrixTranslate(car.position.x, car.position.y, car.position.z));
+    const Matrix attitude = MatrixMultiply(MatrixRotateX(car.pitch + car.gradePitch), MatrixRotateZ(car.roll));
+    const Matrix body = MatrixMultiply(MatrixMultiply(MatrixTranslate(0, -spec.cgHeight, 0), attitude),
+                                       MatrixMultiply(MatrixTranslate(0, spec.cgHeight, 0), heading));
     rlPushMatrix();
-    rlTranslatef(car.position.x, car.position.y, car.position.z);
+    rlTranslatef(car.position.x, car.position.y + 0.025f, car.position.z);
     rlRotatef(-car.heading * RAD2DEG, 0, 1, 0);
-    const float halfTrack = spec.trackWidth / 2;
+    rlRotatef(car.gradePitch * RAD2DEG, 1, 0, 0);
+    rlScalef(spec.trackWidth * 0.69f, 1, spec.wheelbase * 0.85f);
+    DrawCircle3D({}, 1, {1, 0, 0}, -90, {13, 19, 22, 107});
+    rlPopMatrix();
+    rlDrawRenderBatchActive();
+
+    const auto part = [](const Model& model, Vector3 size, Matrix transform, Color tint) {
+        Material material = model.materials[0];
+        material.maps[MATERIAL_MAP_DIFFUSE].color = tint;
+        DrawMesh(model.meshes[0], material, MatrixMultiply(MatrixScale(size.x, size.y, size.z), transform));
+    };
+    const auto box = [&](Vector3 center, Vector3 size, Color tint, float tilt = 0.0f) {
+        const Matrix placement = MatrixMultiply(MatrixRotateX(tilt), MatrixTranslate(center.x, center.y, center.z));
+        part(cube, size, MatrixMultiply(placement, body), tint);
+    };
+    const float span = spec.trackWidth + 0.30f;
     const float front = spec.wheelbase * spec.rearWeight;
-    const float rear = spec.wheelbase - front;
-    for (float x : {-halfTrack, halfTrack}) {
-        for (float z : {-rear, front}) {
-            rlPushMatrix();
-            rlTranslatef(x, spec.wheelRadius, z);
-            if (z > 0) rlRotatef(-car.steering * RAD2DEG, 0, 1, 0);
-            DrawCylinderEx({-0.14f, 0, 0}, {0.14f, 0, 0},
-                           spec.wheelRadius, spec.wheelRadius, 12, {28, 29, 34, 255});
-            rlPopMatrix();
+    const float back = front - spec.wheelbase;
+    const float length = spec.wheelbase + 1.28f;
+    constexpr Color paint{74, 164, 170, 255};
+    constexpr Color bumper{44, 99, 114, 255};
+    constexpr Color glass{41, 63, 76, 255};
+    const float center = (front + back) * 0.5f;
+    const float tail = center - length / 2;
+    const float nose = center + length / 2;
+    box({0, 0.44f, center}, {span, 0.39f, length}, paint);
+    box({0, 0.61f, nose - 0.50f}, {span * 0.95f, 0.19f, 0.91f}, paint, 0.10f);
+    box({0, 0.63f, tail + 0.54f}, {span * 0.98f, 0.21f, 0.95f}, paint, -0.09f);
+    box({0, 0.85f, center - 0.22f}, {span * 0.77f, 0.42f, 1.22f}, glass);
+    box({0, 1.08f, center - 0.25f}, {span * 0.79f, 0.10f, 1.19f}, paint);
+    box({0, 0.84f, center + 0.45f}, {span * 0.72f, 0.05f, 0.52f}, glass, 0.71f);
+    box({0, 0.83f, center - 0.94f}, {span * 0.74f, 0.06f, 0.50f}, glass, -0.74f);
+    box({0, 0.31f, tail - 0.02f}, {span * 0.96f, 0.18f, 0.16f}, bumper);
+    box({0, 0.43f, tail - 0.105f}, {0.35f, 0.125f, 0.018f}, {232, 223, 180, 255});
+    box({0, 0.30f, nose}, {span * 0.92f, 0.14f, 0.13f}, bumper);
+    for (float side : {-1.0f, 1.0f}) {
+        box({side * span * 0.34f, 0.56f, tail - 0.017f}, {0.36f, 0.14f, 0.07f},
+            car.braking ? Color{255, 67, 45, 255} : Color{188, 50, 46, 255});
+        box({side * span * 0.36f, 0.59f, nose - 0.10f}, {0.31f, 0.14f, 0.17f}, {242, 231, 173, 255});
+        for (float z : {back, front}) {
+            const float x = side * spec.trackWidth / 2;
+            const Matrix yaw = MatrixRotateY(z == front ? -car.steering : 0);
+            const Matrix wheel = MatrixMultiply(MatrixMultiply(yaw, MatrixTranslate(x, spec.wheelRadius, z)), heading);
+            const Matrix horizontal = MatrixRotateZ(-PI / 2);
+            const Matrix rubber = MatrixMultiply(MatrixMultiply(horizontal, MatrixTranslate(-0.13f, 0, 0)), wheel);
+            const Matrix rim = MatrixMultiply(MatrixMultiply(horizontal,
+                                                MatrixTranslate(side * 0.135f - 0.015f, 0, 0)), wheel);
+            part(cylinder, {spec.wheelRadius, 0.26f, spec.wheelRadius}, rubber, {30, 35, 40, 255});
+            part(cylinder, {spec.wheelRadius * 0.60f, 0.03f, spec.wheelRadius * 0.60f}, rim,
+                 {181, 190, 188, 255});
         }
     }
-    rlPopMatrix();
 }

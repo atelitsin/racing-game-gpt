@@ -118,4 +118,6 @@ void StepCar(CarState& car, const CarSpec& spec, const DriverInput& input, float
     car.pitch = Lerp(car.pitch, Clamp(-car.ax * 0.007f, -0.10f, 0.10f), response);
     car.roll = Lerp(car.roll, Clamp(-car.ay * 0.010f, -0.15f, 0.15f), response);
     car.braking = input.brake > 0.05f || input.handbrake;
+    const float slide = std::max(std::abs(frontSlip), std::abs(rearSlip)) + (input.handbrake ? 0.15f : 0);
+    car.skid = Lerp(car.skid, Clamp((slide - 0.09f) * 4, 0, 1) * Clamp((u - 3) / 9, 0, 1), response);
 }

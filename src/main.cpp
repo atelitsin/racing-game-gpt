@@ -1,4 +1,5 @@
 #include "hud.h"
+#include "audio.h"
 #include <raymath.h>
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -17,7 +19,20 @@ bool PadPressed(int button)
     return IsGamepadAvailable(0) && IsGamepadButtonPressed(0, button);
 }
 
-DriverInput FollowTrack(const Race& race, const CarSpec& spec)
+struct KeyboardPulses {
+    float steering{}, throttle{}, brake{};
+
+    static float Emit(float command, float& pending)
+    {
+        pending += command;
+        if (std::abs(pending) < 1.0f) return 0;
+        const float pulse = std::copysign(1.0f, pending);
+        pending -= pulse;
+        return pulse;
+    }
+};
+
+DriverInput FollowTrack(const Race& race, const CarSpec& spec, KeyboardPulses& keys)
 {
     const auto& car = race.Car();
     const auto& track = race.Road();
@@ -27,15 +42,61 @@ DriverInput FollowTrack(const Race& race, const CarSpec& spec)
     const float targetDistance = std::fmod(road.road.distance + lookAhead, track.Length());
     const auto target = std::lower_bound(points.begin(), points.end(), targetDistance,
                                         [](const TrackPoint& p, float d) { return p.distance < d; });
-    const auto goal = target == points.end() ? points.front().center : target->center;
+    const auto& next = target == points.end() ? points.front() : *target;
+    const auto& previous = target == points.begin() ? points.back() : *std::prev(target);
+    const float end = target == points.end() ? track.Length() : next.distance;
+    const auto goal = target == points.begin() ? next.center :
+                      Vector3Lerp(previous.center, next.center,
+                                  (targetDistance - previous.distance) / (end - previous.distance));
     const auto delta = Vector3Subtract(goal, car.position);
     const float forward = Vector3DotProduct(Forward(car.heading), delta);
     const float right = Vector3DotProduct(Right(car.heading), delta);
     const float angle = std::atan2(2 * spec.wheelbase * right, forward * forward + right * right);
     const float maxSteering = spec.steeringAngle / (1 + spec.steeringSensitivity * car.speed);
-    const float throttle = std::clamp((18.0f - car.speed) * 0.42f, 0.f, 1.f);
-    const float brake = std::clamp((car.speed - 18.5f) * 0.32f, 0.f, 1.f);
-    return {throttle, brake, std::clamp(angle / maxSteering, -1.0f, 1.0f)};
+    const float throttle = std::clamp((15.5f - car.speed) * 0.42f, 0.f, 1.f);
+    const float brake = std::clamp((car.speed - 16.0f) * 0.32f, 0.f, 1.f);
+    return {KeyboardPulses::Emit(throttle, keys.throttle), KeyboardPulses::Emit(brake, keys.brake),
+            KeyboardPulses::Emit(std::clamp(angle / maxSteering, -1.0f, 1.0f), keys.steering)};
+}
+
+void CheckSimulation(const Track& track, const CarSpec& spec)
+{
+    const auto& line = track.Points().front();
+    const Vector3 ahead = Vector3Add(line.center, Vector3Scale(line.tangent, 2));
+    const auto start = track.StartingCar();
+    LapProgress shortcut;
+    shortcut.Update(track, ahead, start.position);
+    if (shortcut.Passed() != 0) throw std::runtime_error("Reverse crossing counted");
+    shortcut.Update(track, start.position, ahead);
+    shortcut.Update(track, start.position, ahead);
+    if (shortcut.Passed() != 1) throw std::runtime_error("Shortcut counted");
+
+    const auto verge = Vector3Add(line.center, Vector3Scale(line.right, line.width));
+    const auto grass = track.Sample(verge);
+    if (grass.onRoad || grass.surface.grip >= 1) throw std::runtime_error("Missing grass grip loss");
+    CarState asphaltCar{}, grassCar{}, braking{};
+    asphaltCar.speed = grassCar.speed = braking.speed = 22;
+    for (int i = 0; i < 48; ++i) {
+        StepCar(asphaltCar, spec, {}, step);
+        StepCar(grassCar, spec, {}, step, grass.surface);
+        StepCar(braking, spec, {0, 1, 0}, step);
+    }
+    if (grassCar.speed >= asphaltCar.speed - 0.1f || braking.speed >= asphaltCar.speed ||
+        braking.pitch <= 0.01f) throw std::runtime_error("Expected grass drag and brake dive");
+
+    CarState slow{}, fast{}, circle{};
+    slow.speed = circle.speed = 13;
+    fast.speed = 45;
+    StepCar(slow, spec, {0, 0, 1}, step);
+    StepCar(fast, spec, {0, 0, 1}, step);
+    if (fast.steering >= slow.steering) throw std::runtime_error("Missing steering speed sensitivity");
+    for (int i = 0; i < 2000 && circle.heading < 2 * PI; ++i) {
+        const float throttle = std::clamp((14.0f - circle.speed) * 0.45f, 0.0f, 1.0f);
+        StepCar(circle, spec, {throttle, 0, 0.42f}, step);
+    }
+    if (circle.heading < 2 * PI || Vector3Length(circle.position) > 16)
+        throw std::runtime_error("Constant-radius handling check failed");
+    std::cout << "Physics checks passed: steering, circle, braking, grass and shortcut rejection\n";
 }
 
 struct SmokeDirectory {
@@ -60,99 +121,115 @@ struct SmokeDirectory {
 
 int main(int argc, char** argv)
 try {
-    const bool smoke = argc == 2 && std::string_view(argv[1]) == "--smoke";
+    const std::string_view flag = argc == 2 ? argv[1] : "";
+    const bool smoke = flag == "--smoke";
     const auto assets = std::filesystem::path(GetApplicationDirectory()) / "assets";
     const CarSpec spec = LoadCar(assets / "cars/serein.car");
     const auto tracks = LoadTracks(assets / "tracks");
     SmokeDirectory smokeDirectory(smoke);
     Race race(smoke ? smokeDirectory.path : RecordDirectory());
-    race.Select(tracks.front());
+    const auto primary = std::find_if(tracks.begin(), tracks.end(),
+                                      [](const Track& track) { return track.Id() == "gp_ring"; });
+    const auto defaultTrack = primary == tracks.end() ? tracks.begin() : primary;
+    race.Select(*defaultTrack);
+    if (smoke && primary != tracks.end()) CheckSimulation(*primary, spec);
 
     InitWindow(1280, 720, "Alpine Racing");
     if (!IsWindowReady()) return 1;
     SetTargetFPS(60);
-    RaceCamera camera;
-    int selection = 0, selectedTrack = 0;
-    int pendingShift = 0, smokeFrames = 0;
-    bool pendingTransmission = false, quit = false;
-    double accumulator = 0;
-    while (!quit && !WindowShouldClose()) {
-        const float dt = std::min(GetFrameTime(), 0.1f);
-        const auto phase = race.State();
-        bool resetView = false;
-        const bool start = PadPressed(GAMEPAD_BUTTON_MIDDLE_RIGHT);
-        const bool confirm = IsKeyPressed(KEY_ENTER) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ||
-                             ((phase == Phase::Menu || phase == Phase::Finished) && start);
-        const bool pause = IsKeyPressed(KEY_P) || start;
-        if (phase == Phase::Menu) {
-            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN) ||
-                PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN)) {
-                selection ^= 1;
-            }
-            const int direction = int(IsKeyPressed(KEY_RIGHT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
-                                - int(IsKeyPressed(KEY_LEFT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
-            if (direction != 0) {
-                selectedTrack = (selectedTrack + direction + int(tracks.size())) % int(tracks.size());
-                race.Select(tracks[selectedTrack]);
-                resetView = true;
-            }
-            if (confirm || (smoke && smokeFrames == 5)) {
-                if (selection == 1) quit = true;
-                else { race.Start(); resetView = true; }
-            }
-        } else if (phase == Phase::Paused) {
-            const int direction = int(IsKeyPressed(KEY_DOWN) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN))
-                                - int(IsKeyPressed(KEY_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP));
-            selection = (selection + direction + 3) % 3;
-            if (pause || (confirm && selection == 0)) race.Resume();
-            else if (confirm) {
-                if (selection == 1) race.Start();
-                else race.BackToMenu();
-                resetView = true;
+    {
+        const CarVisual visual;
+        RaceAudio audio(assets / "audio", !smoke && flag != "--mute");
+        RaceCamera camera;
+        int selection = 0, selectedTrack = int(defaultTrack - tracks.begin());
+        KeyboardPulses keys;
+        DriverInput replay;
+        int keyboardFrame = 0;
+        int pendingShift = 0, smokeFrames = 0;
+        bool pendingTransmission = false, quit = false;
+        double accumulator = 0;
+        while (!quit && !WindowShouldClose()) {
+            const float dt = std::min(GetFrameTime(), 0.1f);
+            const auto phase = race.State();
+            bool resetView = false;
+            const bool start = PadPressed(GAMEPAD_BUTTON_MIDDLE_RIGHT);
+            const bool confirm = IsKeyPressed(KEY_ENTER) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ||
+                                 ((phase == Phase::Menu || phase == Phase::Finished) && start);
+            const bool pause = IsKeyPressed(KEY_P) || start;
+            if (phase == Phase::Menu) {
+                if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN) ||
+                    PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN)) {
+                    selection ^= 1;
+                }
+                const int direction = int(IsKeyPressed(KEY_RIGHT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+                                    - int(IsKeyPressed(KEY_LEFT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
+                if (direction != 0) {
+                    selectedTrack = (selectedTrack + direction + int(tracks.size())) % int(tracks.size());
+                    race.Select(tracks[selectedTrack]);
+                    resetView = true;
+                }
+                if (confirm || (smoke && smokeFrames == 5)) {
+                    if (selection == 1) quit = true;
+                    else { race.Start(); resetView = true; }
+                }
+            } else if (phase == Phase::Paused) {
+                const int direction = int(IsKeyPressed(KEY_DOWN) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+                                    - int(IsKeyPressed(KEY_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP));
+                selection = (selection + direction + 3) % 3;
+                if (pause || (confirm && selection == 0)) race.Resume();
+                else if (confirm) {
+                    if (selection == 1) race.Start();
+                    else race.BackToMenu();
+                    resetView = true;
+                    selection = 0;
+                }
+            } else if (phase == Phase::Finished) {
+                if (confirm) { race.BackToMenu(); resetView = true; }
+            } else if (pause) {
+                race.Pause();
                 selection = 0;
             }
-        } else if (phase == Phase::Finished) {
-            if (confirm) { race.BackToMenu(); resetView = true; }
-        } else if (pause) {
-            race.Pause();
-            selection = 0;
-        }
 
-        if (resetView) {
-            camera = {};
-            pendingShift = 0;
-            pendingTransmission = false;
-            accumulator = 0;
-        }
-        if (IsKeyPressed(KEY_C) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)) camera.Cycle();
-        DriverInput input = ReadInput();
-        if (race.State() == Phase::Racing) {
-            pendingShift = std::clamp(pendingShift + input.shift, -1, 1);
-            pendingTransmission ^= input.toggleTransmission;
-        }
-        accumulator += smoke ? 0.5 : dt;
-        while (accumulator >= step) {
-            if (smoke) input = FollowTrack(race, spec);
-            input.shift = pendingShift;
-            input.toggleTransmission = pendingTransmission;
-            race.Step(spec, input, step);
-            pendingShift = 0;
-            pendingTransmission = false;
-            accumulator -= step;
-        }
+            if (resetView) {
+                camera = {};
+                pendingShift = 0;
+                pendingTransmission = false;
+                accumulator = 0;
+            }
+            if (IsKeyPressed(KEY_C) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)) camera.Cycle();
+            DriverInput input = ReadInput();
+            if (race.State() == Phase::Racing) {
+                pendingShift = std::clamp(pendingShift + input.shift, -1, 1);
+                pendingTransmission ^= input.toggleTransmission;
+            }
+            accumulator += smoke ? 0.5 : dt;
+            while (accumulator >= step) {
+                if (smoke && race.State() == Phase::Racing) {
+                    if (keyboardFrame++ % 2 == 0) replay = FollowTrack(race, spec, keys);
+                    input = replay;
+                }
+                input.shift = pendingShift;
+                input.toggleTransmission = pendingTransmission;
+                race.Step(spec, input, step);
+                pendingShift = 0;
+                pendingTransmission = false;
+                accumulator -= step;
+            }
 
-        const CarState shown = Interpolate(race.Previous(), race.Car(), float(accumulator / step));
-        BeginDrawing();
-        ClearBackground({113, 166, 192, 255});
-        DrawRectangleGradientV(0, 0, GetScreenWidth(), GetScreenHeight(),
-                               {113, 166, 192, 255}, {222, 226, 195, 255});
-        BeginMode3D(camera.Update(shown, smoke ? 0.5f : dt));
-        race.Road().Draw();
-        if (camera.Mode() == View::Chase) DrawCar(shown, spec);
-        EndMode3D();
-        DrawHud(race, shown, spec, camera.Mode(), selection, tracks.size() > 1);
-        EndDrawing();
-        if (smoke && (++smokeFrames > 330 || race.State() == Phase::Finished)) break;
+            audio.Update(race.State(), race.Car());
+            const CarState shown = Interpolate(race.Previous(), race.Car(), float(accumulator / step));
+            BeginDrawing();
+            ClearBackground({113, 166, 192, 255});
+            DrawRectangleGradientV(0, 0, GetScreenWidth(), GetScreenHeight(),
+                                   {113, 166, 192, 255}, {222, 226, 195, 255});
+            BeginMode3D(camera.Update(shown, smoke ? 0.5f : dt));
+            race.Road().Draw(shown.position);
+            if (camera.Mode() != View::Cockpit) visual.Draw(shown, spec);
+            EndMode3D();
+            DrawHud(race, shown, spec, camera.Mode(), selection, tracks.size() > 1);
+            EndDrawing();
+            if (smoke && (++smokeFrames > 330 || race.State() == Phase::Finished)) break;
+        }
     }
     CloseWindow();
 

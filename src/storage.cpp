@@ -61,7 +61,11 @@ bool SaveLap(const std::filesystem::path& directory, const std::string& track, d
     const auto file = RecordFile(directory, track);
     auto temporary = file;
     const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    temporary += "." + std::to_string(timestamp) + "." + std::to_string(std::random_device{}()) + ".tmp";
+    temporary += ".";
+    temporary += std::to_string(timestamp);
+    temporary += ".";
+    temporary += std::to_string(std::random_device{}());
+    temporary += ".tmp";
     {
         std::ofstream out(temporary);
         out.imbue(std::locale::classic());

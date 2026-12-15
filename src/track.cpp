@@ -3,6 +3,7 @@
 #include <rlgl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -55,7 +56,9 @@ Track Track::Load(const std::filesystem::path& path)
         std::istringstream row(line);
         row >> std::ws;
         if (row.eof()) continue;
-        if (line.substr(line.find_first_not_of(" \t")) == "[points]") {
+        const auto first = line.find_first_not_of(" \t\r");
+        const auto last = line.find_last_not_of(" \t\r");
+        if (line.substr(first, last - first + 1) == "[points]") {
             readingPoints = true;
             continue;
         }
@@ -180,6 +183,7 @@ Track Track::Load(const std::filesystem::path& path)
                 track.grid[{x, z}].push_back(i);
         }
     }
+    if (track.gates.size() < 3) throw std::runtime_error("Track too short for ordered gates");
     const auto& line = track.points.front();
     constexpr int checks = 14;
     for (int row = 0; row < 2; ++row) {
@@ -192,6 +196,35 @@ Track Track::Load(const std::filesystem::path& path)
             quad(a, b, Vector3Add(b, forward), Vector3Add(a, forward),
                  (row + i) % 2 ? RAYWHITE : Color{28, 31, 38, 255});
         }
+    }
+    // Place vegetation deterministically outside the road and shoulders.
+    std::uint32_t seed = 49871;
+    const auto random = [&] {
+        seed = 1664525u * seed + 1013904223u;
+        return float(seed >> 8) / 16777216.0f;
+    };
+    float propDistance = -9;
+    for (const auto& point : track.points) {
+        if (point.distance - propDistance < 9) continue;
+        propDistance = point.distance;
+        for (const float side : {-1.0f, 1.0f}) {
+            if (random() < 0.22f) continue;
+            const float distance = point.width / 2 + 5.5f + 36 * random();
+            Vector3 base = Offset(point, side * distance);
+            const auto road = track.Sample(base);
+            if (std::abs(road.lateral) < road.road.width / 2 + 4.5f) continue;
+            base.y = road.road.center.y;
+            track.props.push_back({base, 3.8f + 9.0f * random(), true});
+        }
+    }
+    const Vector3 origin = control.front().center;
+    for (int i = 0; i < 15; ++i) {
+        const float angle = i * (2 * PI / 15) + 0.20f * random();
+        const float radius = 545 + 95 * random();
+        const Vector3 base{origin.x + std::cos(angle) * radius, track.ground,
+                           origin.z + std::sin(angle) * radius};
+        if (std::abs(track.Sample(base).lateral) > 85)
+            track.props.push_back({base, 48 + 78 * random(), false});
     }
     return track;
 }
@@ -238,9 +271,9 @@ CarState Track::StartingCar() const
     return car;
 }
 
-void Track::Draw() const
+void Track::Draw(Vector3 observer) const
 {
-    DrawPlane({0, ground, 0}, {90000, 90000}, {99, 130, 80, 255});
+    DrawPlane({observer.x, ground, observer.z}, {3000, 3000}, {99, 130, 80, 255});
     rlBegin(RL_TRIANGLES);
     for (const auto& t : triangles) {
         if (rlCheckRenderBatchLimit(3)) {
@@ -253,11 +286,43 @@ void Track::Draw() const
         rlVertex3f(t.c.x, t.c.y, t.c.z);
     }
     rlEnd();
+
+    for (const auto& prop : props) {
+        const float distance = Vector3DistanceSqr(prop.base, observer);
+        if (!prop.tree) {
+            DrawCylinder(prop.base, 0, prop.size * 1.35f, prop.size, 5, {112, 145, 145, 255});
+        } else if (distance < 220 * 220) {
+            const float h = prop.size;
+            DrawCylinder(prop.base, h * 0.036f, h * 0.053f, h * 0.4f, 5, {109, 88, 59, 255});
+            DrawCylinder({prop.base.x, prop.base.y + h * 0.23f, prop.base.z},
+                         0, h * 0.26f, h * 0.68f, 6, {53, 96, 80, 255});
+            DrawCylinder({prop.base.x, prop.base.y + h * 0.51f, prop.base.z},
+                         0, h * 0.20f, h * 0.53f, 6, {72, 117, 89, 255});
+        }
+    }
+
+    const auto& start = points.front();
+    const float post = start.width / 2 + 0.86f;
+    rlPushMatrix();
+    rlTranslatef(start.center.x, start.center.y, start.center.z);
+    rlRotatef(std::atan2(start.tangent.x, start.tangent.z) * RAD2DEG, 0, 1, 0);
+    constexpr Color steel{57, 72, 78, 255};
+    for (const float x : {-post, post}) {
+        DrawCube({x, 2.85f, 0}, 0.30f, 5.8f, 0.54f, steel);
+        DrawCube({x, 0.35f, 0}, 0.73f, 0.75f, 0.76f, {168, 178, 169, 255});
+    }
+    DrawCube({0, 5.55f, 0}, 2 * post + 0.2f, 0.82f, 0.71f, steel);
+    DrawCube({0, 5.52f, -0.371f}, start.width * 0.48f, 0.20f, 0.026f, {227, 233, 117, 255});
+    for (int i = -2; i <= 2; ++i) {
+        DrawCube({i * 0.32f, 5.06f, -0.18f}, 0.24f, 0.20f, 0.36f, {53, 58, 60, 255});
+        DrawCube({i * 0.32f, 5.06f, -0.37f}, 0.12f, 0.10f, 0.021f, {220, 100, 54, 255});
+    }
+    rlPopMatrix();
 }
 
 bool Track::CrossedGate(std::size_t gate, Vector3 before, Vector3 after) const
 {
-    const auto& line = points[gates[gate]];
+    const auto& line = Gate(gate);
     const Vector3 tangent = Vector3Normalize({line.tangent.x, 0, line.tangent.z});
     const float a = Vector3DotProduct(Vector3Subtract(before, line.center), tangent);
     const float b = Vector3DotProduct(Vector3Subtract(after, line.center), tangent);

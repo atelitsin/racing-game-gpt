@@ -26,7 +26,7 @@ struct CarState {
     float steering{};
     float ax{}, ay{};
     float pitch{}, roll{}, gradePitch{};
-    float rpm{}, shiftRemaining{};
+    float rpm{}, shiftRemaining{}, skid{};
     int gear{};
     bool manual{}, braking{};
 };
@@ -35,4 +35,15 @@ CarSpec LoadCar(const std::filesystem::path& path);
 Vector3 Forward(float heading);
 Vector3 Right(float heading);
 CarState Interpolate(const CarState& before, const CarState& after, float alpha);
-void DrawCar(const CarState& car, const CarSpec& spec);
+class CarVisual {
+public:
+    CarVisual();
+    ~CarVisual();
+    CarVisual(const CarVisual&) = delete;
+    CarVisual& operator=(const CarVisual&) = delete;
+    void Draw(const CarState& car, const CarSpec& spec) const;
+
+private:
+    Model cube, cylinder;
+    Shader light;
+};
