@@ -24,6 +24,7 @@ struct CarState {
     float lateralSpeed{};
     float yawRate{};
     float steering{};
+    float throttle{}, brake{}, handbrake{};
     float ax{}, ay{};
     float pitch{}, roll{}, gradePitch{};
     float rpm{}, shiftRemaining{}, skid{};

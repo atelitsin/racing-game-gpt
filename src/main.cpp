@@ -55,8 +55,10 @@ DriverInput FollowTrack(const Race& race, const CarSpec& spec, KeyboardPulses& k
     const float maxSteering = SteeringLimit(spec, car.speed);
     const float throttle = std::clamp((15.5f - car.speed) * 0.42f, 0.f, 1.f);
     const float brake = std::clamp((car.speed - 16.0f) * 0.32f, 0.f, 1.f);
-    return {KeyboardPulses::Emit(throttle, keys.throttle), KeyboardPulses::Emit(brake, keys.brake),
-            KeyboardPulses::Emit(std::clamp(angle / maxSteering, -1.0f, 1.0f), keys.steering)};
+    DriverInput input{KeyboardPulses::Emit(throttle, keys.throttle), KeyboardPulses::Emit(brake, keys.brake),
+                      KeyboardPulses::Emit(std::clamp(angle / maxSteering, -1.0f, 1.0f), keys.steering)};
+    input.keyboardBrake = input.keyboardThrottle = input.keyboardSteering = true;
+    return input;
 }
 
 void CheckSimulation(const Track& track, const CarSpec& spec)
@@ -114,7 +116,46 @@ void CheckSimulation(const Track& track, const CarSpec& spec)
                 throw std::runtime_error("Excessive sideslip during lift-off or braking in a turn");
         }
     }
-    std::cout << "Physics checks passed: steering, circle, lift-off, braking, grass and shortcut rejection\n";
+    for (const float speed : {20.0f, 25.0f}) {
+        CarState drifting{};
+        drifting.speed = speed;
+        drifting.gear = 1;
+        float peakSlip = 0;
+        for (int tick = 0; tick < 240; ++tick) {
+            float slip = std::atan2(drifting.lateralSpeed, drifting.speed);
+            DriverInput command{};
+            command.keyboardSteering = true;
+            command.handbrake = tick >= 20 && tick < 52;
+            // A short handbrake pull, then keyboard countersteering with a dead band.
+            if (tick < 52) command.steering = 1;
+            else if (std::abs(slip) > 4 * DEG2RAD) command.steering = std::copysign(1.0f, slip);
+            StepCar(drifting, spec, command, step);
+            slip = std::atan2(drifting.lateralSpeed, drifting.speed);
+            peakSlip = std::max(peakSlip, std::abs(slip));
+        }
+        const float finalSlip = std::atan2(drifting.lateralSpeed, drifting.speed);
+        if (peakSlip < 7 * DEG2RAD || peakSlip > 25 * DEG2RAD || std::abs(finalSlip) > 3 * DEG2RAD ||
+            std::abs(drifting.yawRate) > 10 * DEG2RAD) {
+            throw std::runtime_error("Handbrake slide or keyboard recovery outside expected range");
+        }
+        std::cout << "Drift at " << speed * 3.6f << " km/h: peak " << peakSlip * RAD2DEG
+                  << " deg, settled " << std::abs(finalSlip) * RAD2DEG << " deg\n";
+    }
+
+    DriverInput key{};
+    key.keyboardSteering = true;
+    key.steering = 1;
+    CarState tap{};
+    tap.speed = 22;
+    for (int i = 0; i < 6; ++i) StepCar(tap, spec, key, step);
+    if (tap.steering > 0.45f * SteeringLimit(spec, tap.speed))
+        throw std::runtime_error("Keyboard tap applies too much steering");
+    for (int i = 0; i < 24; ++i) StepCar(tap, spec, key, step);
+    key.steering = -1;
+    for (int i = 0; i < 6; ++i) StepCar(tap, spec, key, step);
+    if (tap.steering >= 0) throw std::runtime_error("Keyboard countersteering responds too late");
+
+    std::cout << "Physics checks passed: keyboard, drift recovery, lift-off, braking, grass and lap gates\n";
 }
 
 struct SmokeDirectory {
