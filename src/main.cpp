@@ -196,6 +196,7 @@ try {
     InitWindow(1280, 720, "Alpine Racing");
     if (!IsWindowReady()) return 1;
     SetTargetFPS(60);
+    SetExitKey(KEY_NULL);
     {
         const CarVisual visual;
         RaceAudio audio(assets / "audio", !smoke && flag != "--mute");
@@ -205,7 +206,7 @@ try {
         DriverInput replay;
         int keyboardFrame = 0;
         int pendingShift = 0, smokeFrames = 0;
-        bool pendingTransmission = false, quit = false;
+        bool pendingTransmission = false, quit = false, controlsOpen = false;
         double accumulator = 0;
         while (!quit && !WindowShouldClose()) {
             const float dt = std::min(GetFrameTime(), 0.1f);
@@ -214,12 +215,31 @@ try {
             const bool start = PadPressed(GAMEPAD_BUTTON_MIDDLE_RIGHT);
             const bool confirm = IsKeyPressed(KEY_ENTER) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ||
                                  ((phase == Phase::Menu || phase == Phase::Finished) && start);
-            const bool pause = IsKeyPressed(KEY_P) || start;
-            if (phase == Phase::Menu) {
-                if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN) ||
-                    PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN)) {
-                    selection ^= 1;
+            const bool pause = IsKeyPressed(KEY_P) || start ||
+                               (smoke && (smokeFrames == 13 || smokeFrames == 15));
+            const bool escape = IsKeyPressed(KEY_ESCAPE);
+            const bool help = IsKeyPressed(KEY_F1) || (smoke && (smokeFrames == 1 || smokeFrames == 3));
+            const bool wasControlsOpen = controlsOpen;
+            const bool canRestart = phase != Phase::Menu;
+            const bool restart = canRestart && (IsKeyPressed(KEY_R) || (smoke && smokeFrames == 20));
+            if (controlsOpen) {
+                if (help || escape || confirm || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)) controlsOpen = false;
+            } else if (help) {
+                if (phase == Phase::Countdown || phase == Phase::Racing) {
+                    race.Pause();
+                    selection = 0;
                 }
+                controlsOpen = true;
+            } else if (escape) {
+                quit = true;
+            } else if (restart) {
+                race.Start();
+                resetView = true;
+                selection = 0;
+            } else if (phase == Phase::Menu) {
+                const int menuDirection = int(IsKeyPressed(KEY_DOWN) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+                                        - int(IsKeyPressed(KEY_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP));
+                selection = (selection + menuDirection + 3) % 3;
                 const int direction = int(IsKeyPressed(KEY_RIGHT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
                                     - int(IsKeyPressed(KEY_LEFT) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
                 if (direction != 0) {
@@ -228,14 +248,16 @@ try {
                     resetView = true;
                 }
                 if (confirm || (smoke && smokeFrames == 5)) {
-                    if (selection == 1) quit = true;
-                    else { race.Start(); resetView = true; }
+                    if (selection == 0) { race.Start(); resetView = true; }
+                    else if (selection == 1) controlsOpen = true;
+                    else quit = true;
                 }
             } else if (phase == Phase::Paused) {
                 const int direction = int(IsKeyPressed(KEY_DOWN) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN))
                                     - int(IsKeyPressed(KEY_UP) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP));
-                selection = (selection + direction + 3) % 3;
+                selection = (selection + direction + 4) % 4;
                 if (pause || (confirm && selection == 0)) race.Resume();
+                else if (confirm && selection == 2) controlsOpen = true;
                 else if (confirm) {
                     if (selection == 1) race.Start();
                     else race.BackToMenu();
@@ -243,19 +265,37 @@ try {
                     selection = 0;
                 }
             } else if (phase == Phase::Finished) {
-                if (confirm) { race.BackToMenu(); resetView = true; }
-            } else if (pause) {
+                if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_DOWN) || PadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP) ||
+                    PadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN)) selection ^= 1;
+                if (confirm) {
+                    if (selection == 0) race.Start();
+                    else race.BackToMenu();
+                    resetView = true;
+                    selection = 0;
+                }
+            } else if (pause || (!smoke && !IsWindowFocused())) {
                 race.Pause();
                 selection = 0;
             }
 
+            if (smoke && ((smokeFrames == 1 && !controlsOpen) || (smokeFrames == 3 && controlsOpen) ||
+                (smokeFrames == 13 && race.State() != Phase::Paused) ||
+                (smokeFrames == 20 && (race.State() != Phase::Countdown || race.Time() != 0)))) {
+                throw std::runtime_error("Menu, pause or quick restart action failed");
+            }
+
             if (resetView) {
-                camera = {};
+                camera.Reset();
+                keys = {};
+                replay = {};
+                keyboardFrame = 0;
                 pendingShift = 0;
                 pendingTransmission = false;
                 accumulator = 0;
             }
-            if (IsKeyPressed(KEY_C) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)) camera.Cycle();
+            if (!controlsOpen && !wasControlsOpen &&
+                (IsKeyPressed(KEY_C) || PadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT)))
+                camera.Cycle();
             DriverInput input = ReadInput();
             if (race.State() == Phase::Racing) {
                 pendingShift = std::clamp(pendingShift + input.shift, -1, 1);
@@ -285,7 +325,7 @@ try {
             race.Road().Draw(shown.position);
             if (camera.Mode() != View::Cockpit) visual.Draw(shown, spec);
             EndMode3D();
-            DrawHud(race, shown, spec, camera.Mode(), selection, tracks.size() > 1);
+            DrawHud(race, shown, spec, camera.Mode(), selection, tracks.size() > 1, controlsOpen);
             EndDrawing();
             if (smoke && (++smokeFrames > 330 || race.State() == Phase::Finished)) break;
         }
@@ -301,8 +341,30 @@ try {
                   << race.Time() << " s\n";
         if (race.State() != Phase::Finished || !race.Saved() || loaded.size() != 1 ||
             loaded.front() != race.Time() || race.SessionBest() != race.Time()) return 1;
+        double sectors = 0;
+        for (std::size_t i = 0; i < race.Splits().size(); ++i) {
+            const double seconds = race.SectorTime(i);
+            if (seconds <= 0) return 1;
+            sectors += seconds;
+            std::cout << "S" << i + 1 << ": " << seconds << " s\n";
+        }
+        if (std::abs(sectors - race.Time()) > 1e-8) return 1;
+        const double best = race.SessionBest();
+        race.Start();
+        if (race.State() != Phase::Countdown || race.Time() != 0 || race.GatesPassed() != 0 ||
+            race.Best() != loaded || race.SessionBest() != best || !race.HasSplitReference() ||
+            race.Splits() != std::array<double, 3>{}) return 1;
+        race.Pause();
+        const double remaining = race.Countdown();
+        race.Step(spec, {}, 0.5);
+        if (race.State() != Phase::Paused || race.Countdown() != remaining) return 1;
+        race.Resume();
+        race.Step(spec, {}, remaining);
+        race.Step(spec, {}, step);
+        if (race.State() != Phase::Racing || race.Time() != step) return 1;
         race.BackToMenu();
-        if (race.State() != Phase::Menu || race.Time() != 0) return 1;
+        if (race.State() != Phase::Menu || race.Time() != 0 || race.SessionBest() != best) return 1;
+        std::cout << "Restart, pause and return to menu verified\n";
     }
     return 0;
 }

@@ -7,6 +7,13 @@ Race::Race(std::filesystem::path recordDirectory) : directory(std::move(recordDi
 void Race::Select(const Track& selected)
 {
     track = &selected;
+    std::size_t gate = 1;
+    for (std::size_t sector = 0; sector < sectorGates.size(); ++sector) {
+        const float target = track->Length() * (float(sector + 1) / 3);
+        const auto limit = track->GateCount() - (sectorGates.size() - sector);
+        while (gate < limit && track->Gate(gate).distance < target) ++gate;
+        sectorGates[sector] = gate++;
+    }
     BackToMenu();
     records = LoadRecords(directory, track->Id());
 }
@@ -17,6 +24,9 @@ void Race::BackToMenu()
     car = previous = track->StartingCar();
     elapsed = 0;
     lap = {};
+    splits = {};
+    const auto best = session.find(track->Id());
+    reference = best == session.end() ? std::array<double, 3>{} : best->second;
 }
 
 void Race::Start()
@@ -49,11 +59,22 @@ void Race::Step(const CarSpec& spec, const DriverInput& input, double dt)
         car.gradePitch = - std::asin(Clamp(grade, -1, 1));
     }
     elapsed += dt;
-    if (!lap.Update(*track, previous.position, car.position)) return;
+    const auto previousGate = lap.Passed();
+    const bool finished = lap.Update(*track, previous.position, car.position);
+    if (!finished) {
+        if (lap.Passed() != previousGate) {
+            const auto gate = lap.Passed() - 1;
+            for (std::size_t sector = 0; sector < sectorGates.size(); ++sector) {
+                if (gate == sectorGates[sector]) splits[sector] = elapsed;
+            }
+        }
+        return;
+    }
 
+    splits[2] = elapsed;
     phase = Phase::Finished;
     auto& best = session[track->Id()];
-    if (best == 0 || elapsed < best) best = elapsed;
+    if (best.back() == 0 || elapsed < best.back()) best = splits;
     newRecord = records.empty() || elapsed < records.front();
     saved = SaveLap(directory, track->Id(), elapsed);
     if (saved) records = LoadRecords(directory, track->Id());
@@ -62,7 +83,23 @@ void Race::Step(const CarSpec& spec, const DriverInput& input, double dt)
 double Race::SessionBest() const
 {
     const auto best = session.find(track->Id());
-    return best == session.end() ? 0 : best->second;
+    return best == session.end() ? 0 : best->second.back();
+}
+
+double Race::SectorTime(std::size_t sector) const
+{
+    if (splits[sector] == 0) return 0;
+    return sector == 0 ? splits[0] : splits[sector] - splits[sector - 1];
+}
+
+double Race::SplitDelta(std::size_t sector) const
+{
+    return splits[sector] - reference[sector];
+}
+
+bool Race::HasSplitReference() const
+{
+    return reference.back() > 0;
 }
 
 void Race::Pause()

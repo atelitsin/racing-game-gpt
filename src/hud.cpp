@@ -67,6 +67,36 @@ void Minimap(const Track& track, const CarState& car, const TrackPoint* missed, 
     DrawCircleV(marker, 3.8f, accent);
 }
 
+void Controls(int w, int h)
+{
+    DrawRectangle(0, 0, w, h, {8, 15, 20, 200});
+    constexpr int width = 686, height = 385;
+    const int x = (w - width) / 2, y = (h - height) / 2;
+    DrawRectangle(x, y, width, height, panel);
+    DrawRectangle(x, y, width, 4, accent);
+    Label("CONTROLS", x + 24, y + 22, 38);
+    Label("KEYBOARD", x + 224, y + 87, 16, accent);
+    Label("GAMEPAD", x + 464, y + 87, 16, accent);
+    const char* const rows[][3] = {
+        {"Steer", "A / D or arrows", "Left stick"},
+        {"Accelerate / brake", "W / S or arrows", "Right / left trigger"},
+        {"Handbrake", "Space", "A"},
+        {"Shift up / down", "1 / 2", "X / Y"},
+        {"Camera", "C", "B"},
+        {"Pause / resume", "P", "Start"},
+        {"Restart attempt", "R", "Pause > Restart"}
+    };
+    int line = y + 120;
+    for (const auto& row : rows) {
+        Label(row[0], x + 24, line, 16);
+        Label(row[1], x + 224, line, 16, soft);
+        Label(row[2], x + 464, line, 16, soft);
+        line += 27;
+    }
+    Label("M   AUTO / MANUAL", x + 24, y + 318, 15, soft);
+    Label("ENTER / ESC / B   BACK", x + 24, y + 349, 17, accent);
+}
+
 void Interior(View view)
 {
     const int w = GetScreenWidth(), h = GetScreenHeight();
@@ -81,7 +111,7 @@ void Interior(View view)
 }
 
 void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View view, int selection,
-             bool canSelectTrack)
+             bool canSelectTrack, bool controlsOpen)
 {
     const int w = GetScreenWidth(), h = GetScreenHeight();
     const auto phase = race.State();
@@ -96,7 +126,8 @@ void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View vi
         Label(TextFormat("%.2f KM   /   TIME TRIAL", road.Length() / 1000), 43, 288, 18, soft);
         if (canSelectTrack) Label("LEFT / RIGHT   CHANGE CIRCUIT", 43, 318, 15, accent);
         Option("Start", 42, 355, 310, selection == 0);
-        Option("Quit", 42, 406, 310, selection == 1);
+        Option("Controls", 42, 406, 310, selection == 1);
+        Option("Quit", 42, 457, 310, selection == 2);
         Label("WASD / ARROWS   DRIVE", 43, h - 76, 17, soft);
         Label("SPACE   HANDBRAKE      C   CAMERA", 43, h - 48, 17, soft);
 
@@ -106,6 +137,7 @@ void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View vi
         for (std::size_t i = 0; i < race.Best().size(); ++i)
             Label(TextFormat("%02d   %s", int(i + 1), LapTime(race.Best()[i]).c_str()),
                   w - 256, 101 + int(i) * 28, 19);
+        if (controlsOpen) Controls(w, h);
         return;
     }
 
@@ -115,10 +147,22 @@ void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View vi
     const bool missed = phase == Phase::Racing && skipped > 18 && skipped < road.Length() / 2;
     Interior(view);
     Minimap(road, car, missed ? &nextGate : nullptr, w - 256, 29);
-    DrawRectangle(32, 29, 274, 112, panel);
+    DrawRectangle(32, 29, 274, 145, panel);
     Label("LAP 01 / 01", 47, 42, 17, accent);
     Label(LapTime(race.Time()).c_str(), 46, 63, 37);
     Label(TextFormat("BEST   %s", LapTime(best).c_str()), 48, 110, 17, soft);
+    const auto& splits = race.Splits();
+    const int completed = int(splits[0] > 0) + int(splits[1] > 0) + int(splits[2] > 0);
+    if (completed > 0 && completed < 3 && race.Time() - splits[completed - 1] < 4) {
+        const auto sector = static_cast<std::size_t>(completed - 1);
+        Label(TextFormat("S%d   %s", completed, LapTime(race.SectorTime(sector)).c_str()), 48, 140, 16, accent);
+        if (race.HasSplitReference()) {
+            const double delta = race.SplitDelta(sector);
+            Label(TextFormat("%+.3f", delta), 219, 140, 16, delta > 0 ? ORANGE : accent);
+        }
+    } else {
+        Label(TextFormat("SECTOR %d / 3", std::min(completed + 1, 3)), 48, 140, 16, soft);
+    }
 
     const int ix = w - 281, iy = h - 143;
     DrawRectangle(ix, iy, 249, 112, panel);
@@ -138,7 +182,7 @@ void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View vi
 
     if (missed) {
         DrawRectangle(w / 2 - 139, 29, 278, 42, panel);
-        Center("RETURN TO MISSED GATE", w / 2, 43, 16, accent);
+        Center("MISSED GATE   /   R RESTART", w / 2, 43, 16, accent);
     }
     if (phase == Phase::Countdown || (phase == Phase::Racing && race.Time() < 0.8)) {
         const char* text = phase == Phase::Countdown ? TextFormat("%d", int(std::ceil(race.Countdown()))) : "GO";
@@ -147,21 +191,29 @@ void DrawHud(const Race& race, const CarState& car, const CarSpec& spec, View vi
     }
     if (phase == Phase::Paused || phase == Phase::Finished) {
         DrawRectangle(0, 0, w, h, {8, 15, 20, 167});
-        const int x = w / 2 - 221, y = h / 2 - 153;
-        DrawRectangle(x, y, 442, 306, panel);
+        const int height = phase == Phase::Paused ? 348 : 391;
+        const int x = w / 2 - 221, y = (h - height) / 2;
+        DrawRectangle(x, y, 442, height, panel);
         DrawRectangle(x, y, 442, 4, accent);
         if (phase == Phase::Paused) {
             Label("PAUSED", x + 22, y + 30, 45);
             Option("Resume", x + 22, y + 114, 398, selection == 0);
             Option("Restart", x + 22, y + 166, 398, selection == 1);
-            Option("Main menu", x + 22, y + 218, 398, selection == 2);
+            Option("Controls", x + 22, y + 218, 398, selection == 2);
+            Option("Main menu", x + 22, y + 270, 398, selection == 3);
         } else {
             Label(race.NewRecord() ? "NEW TRACK RECORD" : "LAP COMPLETE", x + 22, y + 22, 23, accent);
             Label(LapTime(race.Time()).c_str(), x + 22, y + 57, 57);
             Label(TextFormat("SESSION BEST    %s", LapTime(race.SessionBest()).c_str()), x + 23, y + 128, 19, soft);
             Label(TextFormat("TRACK BEST       %s", LapTime(best).c_str()), x + 23, y + 156, 19, soft);
-            if (!race.Saved()) Label("RECORD FILE UNAVAILABLE", x + 23, y + 185, 15, accent);
-            Option("Main menu", x + 22, y + 228, 398, true);
+            for (std::size_t i = 0; i < splits.size(); ++i) {
+                Label(TextFormat("S%d  %s", int(i + 1), LapTime(race.SectorTime(i)).c_str()),
+                      x + 23 + int(i) * 131, y + 192, 15, accent);
+            }
+            if (!race.Saved()) Label("RECORD FILE UNAVAILABLE", x + 23, y + 220, 15, soft);
+            Option("Restart", x + 22, y + 249, 398, selection == 0);
+            Option("Main menu", x + 22, y + 301, 398, selection == 1);
         }
     }
+    if (controlsOpen) Controls(w, h);
 }
